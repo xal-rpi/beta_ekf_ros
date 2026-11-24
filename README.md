@@ -32,6 +32,7 @@ All topics are private and can be remapped. The default interfaces are:
 - Output `~/state` (`beta_ekf_ros/BetaEkfState`).
 - Output `~/odometry` (`nav_msgs/Odometry`).
 - Output `~/beta` (`std_msgs/Float32`).
+- Output `casadi_ekf/debug` (`beta_ekf_ros/BetaEkfDebug`), debug outputs with the same stamp as `~/state`.
 - Service `~/reset` (`std_srvs/Trigger`).
 
 The node initializes from the first valid vehicle-state sample. Its timer calls
@@ -62,9 +63,10 @@ ros2 param set /beta_ekf measurement_fuse_ratio 0.5
 
 Changing `loop_rate_hz` or a topic-name parameter requires restarting the node.
 
-GPS velocity, gyro, and wheel-speed fusion can also be enabled independently
-with `fuse_gps_velocity`, `fuse_gyro`, and `fuse_wheel_speed`. These are re-read
-every loop, so they can be switched with `ros2 param set` while the node runs.
+GPS velocity and gyro fusion can also be enabled independently with
+`fuse_gps_velocity` and `fuse_gyro`. These are re-read every loop, so they can
+be switched with `ros2 param set` while the node runs. (The rear wheel speed is
+a process-model input, not a fused measurement; see below.)
 
 ## Changing topics or message types
 
@@ -94,8 +96,40 @@ unchanged.
 ROS messages use ENU world and FLU body axes. The wrapper converts those data
 to the EKF API's NED world and FRD body convention. The live BeamNG state is
 provided as body-frame velocity and orientation quaternion. Inputs use SI units:
-torque in N m, steering in radians, wheel speed in m/s, and normalized brake in
-the inclusive range `[0, 1]`.
+rear wheel speed in m/s, steering in radians, and normalized brake in the
+inclusive range `[0, 1]`.
+
+## Rear wheel speed as process-model input
+
+The process model takes the **measured rear wheel speed** (mean of `w_rl`,
+`w_rr`) as an input, `u = [rear_wheelspeed_ms, roadwheel_angle, brake]`. The
+rear wheel torque estimate is not used, and the state has no wheel speed
+(9 states: `[pos_e, pos_n, psi, vx, vy, yaw_rate, fcog_x, fcog_y, mu_scale]`).
+The wheel speed sets the rear slip ratio, which drives the rear tire forces and
+from there `vx`, `vy`, `yaw_rate` and `fcog_x/y`. This removes the effect of
+torque-input errors on the estimate. The export switch is `WHEEL_SPEED_INPUT`
+in `process_model_and_jacobians_export.ipynb` (`XAL_WHEEL_SPEED_INPUT` in
+`generated/xal_ekf_dimensions.h`). Equations and the reasoning are in
+[docs/wheel_speed_input_plan_2026-11-12.md](docs/wheel_speed_input_plan_2026-11-12.md).
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `wheel_speed_scale` | 1.019 | Radius correction `s_w` applied to the measured wheel speed before predict (live). |
+| `tuning.sigma_wheel_speed_input` | 0.1 m/s | Wheel-speed input noise, added to the covariance as `G·σ²·Gᵀ` |
+| `tuning.sigma_steer_input` | 0.005 rad | Steering input noise, same treatment |
+
+**Calibrate `wheel_speed_scale`** on every vehicle / tire change. A wheel
+speed that reads 1.9 % low (as on the BeamNG UTV) is a constant −1.9 % slip,
+which the model turns into a false braking force of about 1–1.5 kN in straight
+driving:
+
+```sh
+python3 docs/analysis/calibrate_wheel_speed_scale.py <bag_dir>
+ros2 param set /beta_ekf wheel_speed_scale 1.0194
+```
+
+The script takes the median of `vx / w_rear` over straight, near-constant-speed,
+low-throttle samples. Run 004: 1.0194.
 
 Every `BetaEKFTuning` member is available under the `tuning.*` parameter
 namespace. The `tuning.*` parameters are re-read on every estimator loop, so
@@ -115,7 +149,6 @@ the state follow the measurements faster and trust the model less.
 | `tuning.q_psi` | 0.01 | heading |
 | `tuning.q_vx`, `tuning.q_vy` | 0.5 | body velocity |
 | `tuning.q_yaw_rate` | 0.1 | yaw rate |
-| `tuning.q_rear_ws` | 1.0 | rear wheel speed |
 | `tuning.q_delta_fx`, `tuning.q_delta_fy` | 1.0 | filtered specific forces (`fcog_x`/`fcog_y`) |
 
 The `mu_scale` process noise is fixed in code at `1e-4 * dt`.
@@ -128,14 +161,13 @@ Measurement variances. Smaller values mean the sensor is trusted more.
 |---|---|---|
 | `tuning.r_vx`, `tuning.r_vy` | 0.8 (m/s)² | GPS body velocity |
 | `tuning.r_yaw_rate` | 0.01 (rad/s)² | gyro z |
-| `tuning.r_rear_ws` | 0.25 (m/s)² | rear wheel speed |
 | `tuning.r_accel_x`, `tuning.r_accel_y` | 1.0 (m/s²)² | accelerometer |
 | `tuning.r_beta` | (10°)² | sideslip (when fused) |
 
 `tuning.gate_gamma_max` (default 1600) is the Mahalanobis innovation gate, and
 `tuning.v_min` (default 0.3 m/s) is the minimum speed for beta fusion.
-Accelerometer fusion is always on; GPS velocity, gyro and wheel speed are
-switched with the `fuse_*` parameters.
+Accelerometer fusion is always on; GPS velocity and gyro are switched with the
+`fuse_*` parameters.
 
 > **Note:** `I_mu` (below) scales with `1/R`. After changing any `r_*` value or
 > `measurement_fuse_ratio`, re-check `I_mu_low` / `I_mu_high`.
@@ -187,6 +219,7 @@ Once per loop:
 | `tuning.mu_obs_p_low` | 1e-3 | P_mu floor at c_mu = 1 |
 | `tuning.mu_initial_value` | 1.0 | `mu_scale` at every (re)initialization, applied at the next reset. Together with a frozen confidence (see the fixed-friction replays) it holds a chosen friction. |
 | `tuning.mu_initial_variance` | 0.25 | P_mu at every (re)initialization, applied at the next reset. 0.25 (σ = 0.5) lets the first informative maneuver move `mu_scale` a lot; a value near the settled P_mu (e.g. 0.002) avoids that. |
+| `tuning.mu_update_min_speed` | 2.0 m/s (`XAL_LOW_SPEED_V_HI`) | No `mu_scale` update at or below this planar speed: `c_mu` is multiplied by `w_speed` = 0. Below it the slip ratio is ill-conditioned and the low-speed blend is active. 3.0 removes the launch transient seen in the donut runs. |
 
 Invalid values are clamped (`I_mu_high` to `I_mu_low + 1e-9`, `a` to `1e-3`),
 and the node prints a throttled warning.
@@ -198,7 +231,7 @@ Recommended procedure:
    braking.
 2. Plot `i_mu_filt` on a log scale. Set `I_mu_low` to the straight-driving
    level and `I_mu_high` to the level held during clearly informative maneuvers.
-3. Read the settled `variance[9]` (P_mu) from the same run; call it P_base.
+3. Read the settled `variance[8]` (P_mu) from the same run; call it P_base.
 4. Set `tuning.mu_obs_p_high ≈ P_base` and `tuning.mu_obs_p_low ≈ 0.1·P_base`.
    **Do not leave `p_high` at 0.25.** That keeps P_mu large, which makes
    `mu_scale` jumpy and lets it absorb model mismatch (observed: `mu_scale`
@@ -211,7 +244,10 @@ acceleration and braking carries friction information as well as cornering
 (the front axle contributes under braking only when it reaches its friction
 circle, since its brake law uses `mu_y`). Re-check `I_mu_low` / `I_mu_high`
 whenever the export switch changes; the lateral-only levels measured in
-run 089 (`i_mu_filt` ≈ 0.03 in the valid window) are a lower bound.
+run 089 (`i_mu_filt` ≈ 0.03 in the valid window) are a lower bound. With the
+wheel speed as an input there is no wheel-speed channel: in the run 004 donut
+`i_mu_filt` is ≈ 6 in the steady slide (≈ 9.5 with the torque input), carried
+mostly by accel x (78 %).
 
 ```sh
 ros2 param set /beta_ekf tuning.I_mu_low 0.0
@@ -267,15 +303,28 @@ with figures, is in [docs/mu_domain_validation.md](docs/mu_domain_validation.md)
 
 ## Debug features
 
-Both diagnostics are off by default, because each adds one extra CasADi model
-evaluation per loop. They can be toggled while the node runs and do not change
-the EKF state, covariance or gain.
+All debug outputs are in `BetaEkfDebug` on `casadi_ekf/debug` (parameter
+`debug_topic`, restart to change). It is published every loop with the same
+header stamp as `BetaEkfState`, so the two topics can be matched by stamp.
+
+| Field | Meaning |
+|---|---|
+| `j_mu`, `mu_scale_ref` | Process-model friction sensitivity (NaN unless `debug_j_mu_enable`) |
+| `tire_forces`, `gamma` | Model tire forces and utilization (NaN unless `debug_tire_util_enable`) |
+| `kappa` | Model longitudinal slip ratio `[front, rear]` (NaN unless `debug_tire_util_enable`) |
+| `alpha` | Model slip angle `[front, rear]` [rad] (NaN unless `debug_tire_util_enable`) |
+| `i_mu_by_channel` | `i_mu` split by measurement channel; the wheel-speed entry is always 0 (always published) |
+| `xi` | Friction sensitivity ξ = ∂x/∂mu_scale (always published) |
+
+The two switched diagnostics are off by default, because each adds one extra
+CasADi model evaluation per loop. They can be toggled while the node runs and
+do not change the EKF state, covariance or gain.
 
 ### Process-model friction sensitivity (`debug_j_mu`)
 
-`debug_j_mu = ‖F[3..8, mu_scale]‖₂` is the `mu_scale` column of the discrete
-process Jacobian over the vehicle rows (`vx`, `vy`, `yaw_rate`, `rear_ws`,
-`fcog_x`, `fcog_y`), excluding the `mu_scale → mu_scale` self-term. It is
+`debug_j_mu = ‖F[3..7, mu_scale]‖₂` is the `mu_scale` column of the discrete
+process Jacobian over the vehicle rows (`vx`, `vy`, `yaw_rate`, `fcog_x`,
+`fcog_y`), excluding the `mu_scale → mu_scale` self-term. It is
 evaluated at the current EKF state, but with `mu_scale` replaced by
 `debug_mu_scale_ref` and with a fixed `dt = 1 / loop_rate_hz`, so it reflects
 the maneuver rather than the estimate. It is near 0 when cruising, rises with
@@ -286,25 +335,36 @@ below 0.5 m/s.
 |---|---|
 | `debug_j_mu_enable` | false |
 | `debug_mu_scale_ref` | 1.0 (live) |
-| `debug_mu_sensitivity_topic` | `casadi_ekf/debug_mu_sensitivity` (restart) |
 
-Outputs: `debug_j_mu` and `debug_mu_scale_ref` in `BetaEkfState` (NaN when
-disabled), and a `std_msgs/Float32` on the debug topic, published only while
-enabled.
+Outputs: `j_mu` and `mu_scale_ref` in `BetaEkfDebug` (NaN when disabled).
 
 ### Tire forces and utilization (`debug_tire_util`)
 
 Model tire forces at the current EKF state, using the estimated `mu_scale`:
 
-- `debug_tire_forces = [Fx_f, Fy_f, Fz_f, Fx_r, Fy_r, Fz_r]`, tire frame [N].
-- `debug_gamma = [front, rear]`, the utilization of each axle's friction limit:
+- `tire_forces = [Fx_f, Fy_f, Fz_f, Fx_r, Fy_r, Fz_r]`, tire frame [N].
+- `gamma = [front, rear]`, the utilization of each axle's friction limit:
   - front (friction circle): `√(Fx² + Fy²) / (mu_y·Fz)`
   - rear (Fiala ellipse): `√((Fx / (mu_x·Fz))² + (Fy / (mu_y·Fz))²)`
 
 γ ≈ 1 means the axle is at its friction limit. γ is a model value, so an error
 in `mu_scale` shows up directly in it (too high a `mu_scale` gives too low a
-γ). `debug_gamma` is NaN below `debug_tire_util_min_speed`, where slip is
+γ). `gamma` is NaN below `debug_tire_util_min_speed`, where slip is
 ill-defined.
+
+The same call gives the wheel slip the tire model uses, from the contact-patch
+velocity `(u_x, u_y)` in the tire frame (XAL convention):
+
+- `kappa = (ω_u − u_x) / max(|u_x|, 0.1)`, `[front, rear]`. Rear: `ω_u` is
+  `rear_wheel_speed_input` and `u_x = vx`. κ > 0 means the wheel is faster than
+  the ground (drive). The front is always 0, since the model has no front wheel
+  speed.
+- `alpha = atan(u_y / max(|u_x|, 0.1))` [rad], `[front, rear]`. Rear:
+  `atan((vy − l_r·r) / vx)` with `l_r` = 1.136 m. α > 0 means the contact
+  patch moves to the left of the wheel heading, which gives a **negative**
+  (rightward) lateral force. This is the opposite sign to SAE.
+
+`kappa` and `alpha` are not gated by speed.
 
 | Parameter | Default |
 |---|---|
@@ -313,19 +373,27 @@ ill-defined.
 
 ```sh
 ros2 param set /beta_ekf debug_j_mu_enable true
-ros2 topic echo /casadi_ekf/debug_mu_sensitivity
+ros2 topic echo /casadi_ekf/debug --field j_mu
 
 ros2 param set /beta_ekf debug_tire_util_enable true
-ros2 topic echo /casadi_ekf/state --field debug_gamma
+ros2 topic echo /casadi_ekf/debug --field gamma
+ros2 topic echo /casadi_ekf/debug --field kappa
+ros2 topic echo /casadi_ekf/debug --field alpha
 ```
 
 ## Friction fields in `BetaEkfState`
 
 | Field | Meaning |
 |---|---|
-| `state[9]`, `variance[9]` | `mu_scale` and its variance P_mu |
+| `state[8]`, `variance[8]` | `mu_scale` and its variance P_mu |
 | `i_mu`, `i_mu_filt` | Raw and filtered friction information |
-| `c_mu` | Confidence used to scale the `mu_scale` gain (when enabled); includes `w_domain` |
+| `c_mu` | Confidence used to scale the `mu_scale` gain (when enabled); includes `w_domain` and `w_speed` |
 | `w_domain`, `gamma_domain`, `kappa_front` | Model-validity weight and the cautious tire utilization / front slip it is based on |
-| `debug_j_mu`, `debug_mu_scale_ref` | Debug Jacobian sensitivity (NaN when off) |
-| `debug_tire_forces`, `debug_gamma` | Debug tire forces and utilization (NaN when off) |
+| `w_speed` | 1 above `tuning.mu_update_min_speed`, else 0 |
+| `rear_wheel_speed_input` | Wheel speed fed to the model (measured × `wheel_speed_scale`) |
+
+
+The debug fields (`j_mu`, tire forces, γ, slip, `i_mu_by_channel`, ξ) are in
+`BetaEkfDebug` on `casadi_ekf/debug` (see "Debug features"). The analysis
+scripts in `docs/analysis/extract_*.py` read bags recorded with the earlier
+message layouts (debug fields in `BetaEkfState`) and do not read new bags.

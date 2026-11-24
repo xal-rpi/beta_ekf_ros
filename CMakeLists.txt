@@ -18,6 +18,7 @@ find_package(std_srvs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/BetaEkfState.msg"
+  "msg/BetaEkfDebug.msg"
   "msg/VehicleInputs.msg"
   DEPENDENCIES builtin_interfaces std_msgs
 )

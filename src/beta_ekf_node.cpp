@@ -1,6 +1,7 @@
 #include "beta_ekf_ros/frame_conversions.hpp"
 
 #include "beta_ekf_casadi.hpp"
+#include "beta_ekf_ros/msg/beta_ekf_debug.hpp"
 #include "beta_ekf_ros/msg/beta_ekf_state.hpp"
 
 extern "C" {
@@ -19,6 +20,7 @@ extern "C" {
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <string>
 
@@ -40,7 +42,7 @@ const char *stateName(int index)
 {
 	static constexpr const char *names[] {
 		"pos_e", "pos_n", "psi", "vx", "vy", "yaw_rate",
-		"rear_wheel_speed", "delta_fx_hat", "delta_fy_hat", "mu_scale"
+		"delta_fx_hat", "delta_fy_hat", "mu_scale"
 	};
 
 	return index >= 0 && index < static_cast<int>(std::size(names))
@@ -81,7 +83,9 @@ private:
 	// -------------------------------------------------------------------------
 	struct ProcessInputs
 	{
-		float rear_wheel_torque_nm{0.0F};  // Scalar [N m], model sign convention.
+		// Measured rear wheel circumferential speed [m/s] (mean of rl/rr), raw:
+		// wheel_speed_scale is applied in rearWheelSpeedInput().
+		float rear_wheel_speed_mps{0.0F};
 		float roadwheel_angle_rad{0.0F};  // Scalar [rad], model steering convention.
 		float brake{0.0F};                // Scalar normalized brake command.
 		bool received{false};
@@ -108,13 +112,6 @@ private:
 		bool updated{false};
 	};
 
-	struct WheelSpeedMeasurement
-	{
-		float rear_wheel_speed_mps{0.0F};  // Scalar circumferential speed [m/s].
-		bool valid{false};
-		bool updated{false};
-	};
-
 	struct AccelMeasurement
 	{
 		float accel_frd[3]{};  // Body FRD linear acceleration [m/s^2].
@@ -134,7 +131,12 @@ private:
 
 		fuse_gps_velocity_ = declare_parameter("fuse_gps_velocity", true);
 		fuse_gyro_ = declare_parameter("fuse_gyro", true);
-		fuse_wheel_speed_ = declare_parameter("fuse_wheel_speed", true);
+
+		// The measured rear wheel speed is a process-model input (it replaces the
+		// rear wheel torque). It is multiplied by this radius correction before
+		// predict: s_w = median(v_x / w_rear) on straight, near-constant-speed
+		// driving (docs/analysis/calibrate_wheel_speed_scale.py). Runtime-settable.
+		wheel_speed_scale_ = declare_parameter("wheel_speed_scale", 1.019);
 
 		odom_frame_ = declare_parameter("odom_frame", "odom");
 		base_frame_ = declare_parameter("base_frame", "base_link");
@@ -145,8 +147,8 @@ private:
 		state_topic_ = declare_parameter("state_topic", "casadi_ekf/state");
 		odometry_output_topic_ = declare_parameter("odometry_output_topic", "casadi_ekf/odometry");
 		beta_topic_ = declare_parameter("beta_topic", "casadi_ekf/beta");
-		debug_mu_sensitivity_topic_ = declare_parameter(
-			"debug_mu_sensitivity_topic", "casadi_ekf/debug_mu_sensitivity");
+		// Debug outputs (BetaEkfDebug), published every loop with the state stamp.
+		debug_topic_ = declare_parameter("debug_topic", "casadi_ekf/debug");
 
 		// Debug j_mu diagnostic: off by default because it re-evaluates the CasADi
 		// model every loop. Both values can be changed at runtime with `ros2 param set`.
@@ -174,7 +176,6 @@ private:
 		tuning.q_vx = tuningParameter("tuning.q_vx", tuning.q_vx);
 		tuning.q_vy = tuningParameter("tuning.q_vy", tuning.q_vy);
 		tuning.q_yaw_rate = tuningParameter("tuning.q_yaw_rate", tuning.q_yaw_rate);
-		tuning.q_rear_ws = tuningParameter("tuning.q_rear_ws", tuning.q_rear_ws);
 		tuning.q_delta_fx = tuningParameter("tuning.q_delta_fx", tuning.q_delta_fx);
 		tuning.q_delta_fy = tuningParameter("tuning.q_delta_fy", tuning.q_delta_fy);
 		tuning.R_vx = tuningParameter("tuning.r_vx", tuning.R_vx);
@@ -183,7 +184,9 @@ private:
 		tuning.R_accel_y = tuningParameter("tuning.r_accel_y", tuning.R_accel_y);
 		tuning.R_beta = tuningParameter("tuning.r_beta", tuning.R_beta);
 		tuning.R_yaw_rate = tuningParameter("tuning.r_yaw_rate", tuning.R_yaw_rate);
-		tuning.R_rear_ws = tuningParameter("tuning.r_rear_ws", tuning.R_rear_ws);
+		tuning.sigma_wheel_speed_input = tuningParameter(
+			"tuning.sigma_wheel_speed_input", tuning.sigma_wheel_speed_input);
+		tuning.sigma_steer_input = tuningParameter("tuning.sigma_steer_input", tuning.sigma_steer_input);
 		tuning.v_min = tuningParameter("tuning.v_min", tuning.v_min);
 		tuning.gate_gamma_max = tuningParameter("tuning.gate_gamma_max", tuning.gate_gamma_max);
 		tuning.mu_obs_enable = declare_parameter("tuning.mu_obs_enable", tuning.mu_obs_enable);
@@ -194,6 +197,10 @@ private:
 			"tuning.mu_confidence_sigmoid_a", tuning.mu_obs_sigmoid_a);
 		tuning.mu_obs_p_high = tuningParameter("tuning.mu_obs_p_high", tuning.mu_obs_p_high);
 		tuning.mu_obs_p_low = tuningParameter("tuning.mu_obs_p_low", tuning.mu_obs_p_low);
+		// mu_scale is not updated at or below this planar speed [m/s]. Default:
+		// XAL_LOW_SPEED_V_HI, where the full XAL dynamics take over.
+		tuning.mu_update_min_speed = tuningParameter(
+			"tuning.mu_update_min_speed", tuning.mu_update_min_speed);
 		ekf_.setTuning(tuning);
 
 		// Initial mu_scale variance used on every (re)initialization. The old
@@ -219,7 +226,6 @@ private:
 		tuning.q_vx = static_cast<float>(get_parameter("tuning.q_vx").as_double());
 		tuning.q_vy = static_cast<float>(get_parameter("tuning.q_vy").as_double());
 		tuning.q_yaw_rate = static_cast<float>(get_parameter("tuning.q_yaw_rate").as_double());
-		tuning.q_rear_ws = static_cast<float>(get_parameter("tuning.q_rear_ws").as_double());
 		tuning.q_delta_fx = static_cast<float>(get_parameter("tuning.q_delta_fx").as_double());
 		tuning.q_delta_fy = static_cast<float>(get_parameter("tuning.q_delta_fy").as_double());
 		tuning.R_vx = static_cast<float>(get_parameter("tuning.r_vx").as_double());
@@ -228,7 +234,9 @@ private:
 		tuning.R_accel_y = static_cast<float>(get_parameter("tuning.r_accel_y").as_double());
 		tuning.R_beta = static_cast<float>(get_parameter("tuning.r_beta").as_double());
 		tuning.R_yaw_rate = static_cast<float>(get_parameter("tuning.r_yaw_rate").as_double());
-		tuning.R_rear_ws = static_cast<float>(get_parameter("tuning.r_rear_ws").as_double());
+		tuning.sigma_wheel_speed_input = static_cast<float>(
+			get_parameter("tuning.sigma_wheel_speed_input").as_double());
+		tuning.sigma_steer_input = static_cast<float>(get_parameter("tuning.sigma_steer_input").as_double());
 		tuning.v_min = static_cast<float>(get_parameter("tuning.v_min").as_double());
 		tuning.gate_gamma_max = static_cast<float>(
 			get_parameter("tuning.gate_gamma_max").as_double());
@@ -256,12 +264,21 @@ private:
 		}
 		tuning.mu_obs_p_high = static_cast<float>(get_parameter("tuning.mu_obs_p_high").as_double());
 		tuning.mu_obs_p_low = static_cast<float>(get_parameter("tuning.mu_obs_p_low").as_double());
+		tuning.mu_update_min_speed = static_cast<float>(
+			get_parameter("tuning.mu_update_min_speed").as_double());
 		ekf_.setTuning(tuning);
 
-		// Fusion switches can be changed at runtime with `ros2 param set`.
+		// Fusion switches and the wheel-speed scale can be changed at runtime
+		// with `ros2 param set`.
 		fuse_gps_velocity_ = get_parameter("fuse_gps_velocity").as_bool();
 		fuse_gyro_ = get_parameter("fuse_gyro").as_bool();
-		fuse_wheel_speed_ = get_parameter("fuse_wheel_speed").as_bool();
+		wheel_speed_scale_ = get_parameter("wheel_speed_scale").as_double();
+	}
+
+	// Radius-corrected rear wheel speed fed to the process model [m/s].
+	float rearWheelSpeedInput() const
+	{
+		return static_cast<float>(wheel_speed_scale_) * process_inputs_.rear_wheel_speed_mps;
 	}
 
 	void createRosInterfaces()
@@ -271,10 +288,9 @@ private:
 		state_publisher_ = create_publisher<msg::BetaEkfState>(state_topic_, sensor_qos);
 		odometry_publisher_ = create_publisher<nav_msgs::msg::Odometry>(odometry_output_topic_, sensor_qos);
 		beta_publisher_ = create_publisher<std_msgs::msg::Float32>(beta_topic_, sensor_qos);
-		// Created unconditionally so debug_j_mu_enable can be toggled at runtime;
-		// it only publishes while the debug diagnostic is enabled.
-		debug_mu_sensitivity_publisher_ = create_publisher<std_msgs::msg::Float32>(
-			debug_mu_sensitivity_topic_, sensor_qos);
+		// Published every loop; j_mu and the tire fields are NaN while their
+		// debug_*_enable flags are off.
+		debug_publisher_ = create_publisher<msg::BetaEkfDebug>(debug_topic_, sensor_qos);
 
 		// ---------------------------------------------------------------------
 		// ROS SUBSCRIPTION ADAPTERS
@@ -385,10 +401,9 @@ private:
 			rear_speed = static_cast<float>(message->w_rl);
 		}
 
+		// Rear wheel speed is a process-model input; the last finite value is held.
 		if (std::isfinite(rear_speed)) {
-			wheel_speed_measurement_.rear_wheel_speed_mps = rear_speed;
-			wheel_speed_measurement_.valid = true;
-			wheel_speed_measurement_.updated = true;
+			process_inputs_.rear_wheel_speed_mps = rear_speed;
 		}
 
 		// Front wheel speed is not fused; it is only used to detect front lock
@@ -409,10 +424,6 @@ private:
 		process_inputs_.roadwheel_angle_rad = static_cast<float>(0.5 * (message->delta_l + message->delta_r));
 		process_inputs_.brake = static_cast<float>(message->brake);
 		process_inputs_.received = true;
-
-		if (finite(message->rear_wheel_torque_est)) {
-			process_inputs_.rear_wheel_torque_nm = static_cast<float>(message->rear_wheel_torque_est);
-		}
 	}
 
 	// Same accumulator logic used by SimpleSubPub::shouldFuseSensor().
@@ -452,7 +463,6 @@ private:
 			gps_measurement_.body_vx,
 			gps_measurement_.body_vy,
 			gps_measurement_.yaw_rate,
-			std::max(gps_measurement_.body_vx, 0.1F),
 			0.0F,
 			0.0F,
 			static_cast<float>(std::max(get_parameter("tuning.mu_initial_value").as_double(), 0.01))
@@ -460,7 +470,7 @@ private:
 		const float mu_initial_variance = static_cast<float>(
 			std::max(get_parameter("tuning.mu_initial_variance").as_double(), 1e-9));
 		float initial_variance[BetaEKF::NX] {
-			25.0F, 25.0F, 1.0F, 0.10F, 0.10F, 0.25F, 1.0F, 4.0F, 4.0F, mu_initial_variance
+			25.0F, 25.0F, 1.0F, 0.10F, 0.10F, 0.25F, 4.0F, 4.0F, mu_initial_variance
 		};
 
 		ekf_.init(initial_state, initial_variance);
@@ -468,14 +478,14 @@ private:
 		reset_requested_ = false;
 		last_gps_accepted_ = false;
 		last_gyro_accepted_ = false;
-		last_wheel_speed_accepted_ = false;
 		last_loop_time_ = std::chrono::steady_clock::now();
 		debug_j_mu_ = std::numeric_limits<float>::quiet_NaN();
 		debug_tire_forces_.fill(std::numeric_limits<float>::quiet_NaN());
 		debug_gamma_.fill(std::numeric_limits<float>::quiet_NaN());
+		debug_slip_.fill(std::numeric_limits<float>::quiet_NaN());
+		debug_innovations_.fill(std::numeric_limits<float>::quiet_NaN());
 		gps_measurement_.updated = false;
 		gyro_measurement_.updated = false;
-		wheel_speed_measurement_.updated = false;
 
 		RCLCPP_INFO(get_logger(), "Beta EKF initialized from the latest odometry sample");
 	}
@@ -487,22 +497,44 @@ private:
 			get_logger(),
 			"Beta EKF reset: state=%s index=%d reason=%s max_abs_F=%.6g "
 			"max_active_state=%.6g max_active_variance=%.6g dt=%.6g "
-			"rear_wheel_torque=%.6g steering=%.6g brake=%.6g",
+			"rear_wheel_speed=%.6g steering=%.6g brake=%.6g",
 			stateName(diagnostics.failed_state), diagnostics.failed_state,
 			diagnostics.failure_kind, diagnostics.maximum_f_abs,
 			diagnostics.maximum_active_state_abs,
 			diagnostics.maximum_active_variance,
-			diagnostics.prediction_dt, diagnostics.rear_wheel_torque,
+			diagnostics.prediction_dt, diagnostics.rear_wheel_speed,
 			diagnostics.roadwheel_angle, diagnostics.brake);
 
 		estimator_initialized_ = false;
 		reset_requested_ = true;
 		last_gps_accepted_ = false;
 		last_gyro_accepted_ = false;
-		last_wheel_speed_accepted_ = false;
 
 		if (gps_measurement_.valid) {
 			initializeFromLatestOdometry();
+		}
+	}
+
+	// Copies the innovation of the fuse*() call just made into debug_innovations_
+	// (state order), if that call reached the EKF update. count_before is
+	// ekf_.updateCount() read before the call; rows are the measured states in
+	// measurement-row order.
+	void recordInnovation(unsigned count_before, std::initializer_list<int> rows)
+	{
+		if (ekf_.updateCount() == count_before) {
+			return;  // Returned before the update; diagnostics belong to an earlier fusion.
+		}
+
+		const auto &diagnostics = ekf_.lastUpdateDiagnostics();
+
+		if (diagnostics.failure == ekf::UpdateFailureReason::InvalidMeasurement) {
+			return;
+		}
+
+		int i = 0;
+
+		for (const int row : rows) {
+			debug_innovations_[row] = diagnostics.innovation[i++];
 		}
 	}
 
@@ -567,8 +599,8 @@ private:
 		const float prediction_dt = static_cast<float>(dt / prediction_steps);
 
 		for (int step = 0; step < prediction_steps; ++step) {
-			const bool prediction_ok = ekf_.predict(
-				process_inputs_.rear_wheel_torque_nm,
+			const bool prediction_ok = ekf_.predictFromWheelSpeed(
+				rearWheelSpeedInput(),
 				process_inputs_.roadwheel_angle_rad,
 				process_inputs_.brake,
 				prediction_dt);
@@ -586,16 +618,19 @@ private:
 		const bool measurement_updated =
 			gps_measurement_.updated ||
 			gyro_measurement_.updated ||
-			wheel_speed_measurement_.updated ||
 			accel_measurement_.updated;
+
+		debug_innovations_.fill(std::numeric_limits<float>::quiet_NaN());
 
 		if (measurement_updated && shouldFuseMeasurements(measurement_fuse_ratio_)) {
 			if (fuse_gps_velocity_ && gps_measurement_.updated && gps_measurement_.valid) {
+				const unsigned count = ekf_.updateCount();
 				last_gps_accepted_ = ekf_.fuseGpsVelNED(
 					gps_measurement_.velocity_ned[0],
 					gps_measurement_.velocity_ned[1],
 					gps_measurement_.velocity_ned[2],
 					gps_measurement_.q_nb);
+				recordInnovation(count, {BetaEKF::VX, BetaEKF::VY});
 				if (!last_gps_accepted_) {
 					warnFusionRejected("GPS velocity");
 				}
@@ -603,19 +638,18 @@ private:
 		}
 
 			if (fuse_gyro_ && gyro_measurement_.updated && gyro_measurement_.valid) {
+				const unsigned count = ekf_.updateCount();
 				last_gyro_accepted_ = ekf_.fuseGyro(gyro_measurement_.gyro_frd);
+				recordInnovation(count, {BetaEKF::YAW_RATE});
 				if (!last_gyro_accepted_) {
 					warnFusionRejected("Gyro");
 				}
 			}
 
-			if (fuse_wheel_speed_ && wheel_speed_measurement_.updated && wheel_speed_measurement_.valid) {
-				last_wheel_speed_accepted_ = ekf_.fuseWheelSpeed(
-					wheel_speed_measurement_.rear_wheel_speed_mps);
-			}
-
 			if (accel_measurement_.updated && accel_measurement_.valid) {
-			    last_accel_accepted_ = ekf_.fuseAccel(accel_measurement_.accel_frd);
+				const unsigned count = ekf_.updateCount();
+				last_accel_accepted_ = ekf_.fuseAccel(accel_measurement_.accel_frd);
+				recordInnovation(count, {BetaEKF::DELTA_FX, BetaEKF::DELTA_FY});
 				// if (!last_accel_accepted_) {
 				// 	warnFusionRejected("Acceleration");
 				// }
@@ -625,7 +659,6 @@ private:
 		// fused later. A future callback must provide a new sample.
 		gps_measurement_.updated = false;
 		gyro_measurement_.updated = false;
-		wheel_speed_measurement_.updated = false;
 		accel_measurement_.updated = false;
 
 		// Model-validity weight, then friction information -> c_mu and the P_mu floor.
@@ -652,6 +685,7 @@ private:
 		debug_tire_util_enable_ = get_parameter("debug_tire_util_enable").as_bool();
 		debug_tire_forces_.fill(std::numeric_limits<float>::quiet_NaN());
 		debug_gamma_.fill(std::numeric_limits<float>::quiet_NaN());
+		debug_slip_.fill(std::numeric_limits<float>::quiet_NaN());
 
 		if (debug_tire_util_enable_) {
 			debug_tire_util_min_speed_ = get_parameter("debug_tire_util_min_speed").as_double();
@@ -665,19 +699,22 @@ private:
 	// DEBUG DIAGNOSTIC: model tire forces and friction-ellipse utilization
 	//
 	// Evaluates xal_tire_forces on local copies at the current EKF state (with
-	// the estimated mu_scale) and inputs. Fills debug_tire_forces_ and, above
+	// the estimated mu_scale) and inputs. Fills debug_tire_forces_, the model
+	// wheel slip debug_slip_ = [kappa_f, kappa_r, alpha_f, alpha_r] and, above
 	// debug_tire_util_min_speed_, debug_gamma_. The EKF is not touched.
 	// -------------------------------------------------------------------------
 	void computeDebugTireUtilization()
 	{
 		std::array<float, XAL_TIRE_N_FORCES> forces{};
 		std::array<float, XAL_TIRE_N_GAMMA> gamma{};
+		std::array<float, XAL_TIRE_N_SLIP> slip{};
 
-		if (!evaluateTireModel(ekf_.muScale(), forces, gamma)) {
+		if (!evaluateTireModel(ekf_.muScale(), forces, gamma, &slip)) {
 			return;  // Leave the outputs NaN.
 		}
 
 		debug_tire_forces_ = forces;
+		debug_slip_ = slip;
 
 		const double speed = std::hypot(ekf_.vx(), ekf_.vy());
 
@@ -687,25 +724,28 @@ private:
 	}
 
 	// Evaluates xal_tire_forces on local copies at the current EKF state and
-	// inputs, with mu_scale replaced by the given value. Returns false if the
-	// CasADi call fails or any output is non-finite.
+	// inputs, with mu_scale replaced by the given value. slip (optional) receives
+	// [kappa_f, kappa_r, alpha_f, alpha_r]. Returns false if the CasADi call
+	// fails or any requested output is non-finite.
 	bool evaluateTireModel(
 		float mu_scale,
 		std::array<float, XAL_TIRE_N_FORCES> &forces,
-		std::array<float, XAL_TIRE_N_GAMMA> &gamma) const
+		std::array<float, XAL_TIRE_N_GAMMA> &gamma,
+		std::array<float, XAL_TIRE_N_SLIP> *slip = nullptr) const
 	{
 		casadi_real x_in[BetaEKF::NX] {
 			ekf_.posE(), ekf_.posN(), ekf_.psi(), ekf_.vx(), ekf_.vy(), ekf_.yawRate(),
-			ekf_.rearWheelSpeed(), ekf_.deltaFxHat(), ekf_.deltaFyHat(), mu_scale
+			ekf_.deltaFxHat(), ekf_.deltaFyHat(), mu_scale
 		};
 		casadi_real u_in[XAL_EKF_NU] {
-			process_inputs_.rear_wheel_torque_nm,
+			rearWheelSpeedInput(),
 			process_inputs_.roadwheel_angle_rad,
 			process_inputs_.brake
 		};
 
 		casadi_real forces_raw[XAL_TIRE_N_FORCES] {};
 		casadi_real gamma_raw[XAL_TIRE_N_GAMMA] {};
+		casadi_real slip_raw[XAL_TIRE_N_SLIP] {};
 
 		const casadi_real *arg[XAL_TIRE_SZ_ARG] {};
 		casadi_real *res[XAL_TIRE_SZ_RES] {};
@@ -716,6 +756,7 @@ private:
 		arg[1] = u_in;
 		res[0] = forces_raw;
 		res[1] = gamma_raw;
+		res[2] = slip_raw;
 
 		if (xal_tire_forces(arg, res, iw, w, 0) != 0) {
 			return false;
@@ -735,6 +776,15 @@ private:
 			}
 		}
 
+		if (slip != nullptr) {
+			for (int i = 0; i < XAL_TIRE_N_SLIP; ++i) {
+				(*slip)[i] = static_cast<float>(slip_raw[i]);
+				if (!std::isfinite((*slip)[i])) {
+					return false;
+				}
+			}
+		}
+
 		return true;
 	}
 
@@ -747,7 +797,7 @@ private:
 	//     gamma evaluated at a cautious mu_scale - 2*sqrt(P_mu) so that an
 	//     over-estimated mu_scale cannot hide saturation;
 	//   - the front wheels lock (measured slip ratio < -mu_domain_kappa_lock),
-	//     which the model cannot represent (no front wheel-speed state);
+	//     which the model cannot represent (no front wheel speed in the model);
 	//   - the vehicle is not moving forward (vx <= 0.5 m/s).
 	// gamma is normalized by friction, so the limits carry over between surfaces.
 	// -------------------------------------------------------------------------
@@ -804,17 +854,17 @@ private:
 	//
 	// Re-evaluates the generated discrete model on local copies only, at the
 	// current EKF state but with mu_scale = debug_mu_scale_ref_ and a fixed
-	// nominal dt, and returns ||F[3..8][MU_SCALE]||_2 (vehicle rows, self-term
+	// nominal dt, and returns ||F[3..7][MU_SCALE]||_2 (vehicle rows, self-term
 	// excluded). The EKF state, covariance, and update logic are not touched.
 	// -------------------------------------------------------------------------
 	float computeDebugMuSensitivity() const
 	{
 		casadi_real x_in[BetaEKF::NX] {
 			ekf_.posE(), ekf_.posN(), ekf_.psi(), ekf_.vx(), ekf_.vy(), ekf_.yawRate(),
-			ekf_.rearWheelSpeed(), ekf_.deltaFxHat(), ekf_.deltaFyHat(), debug_mu_scale_ref_
+			ekf_.deltaFxHat(), ekf_.deltaFyHat(), debug_mu_scale_ref_
 		};
 		casadi_real u_in[XAL_EKF_NU] {
-			process_inputs_.rear_wheel_torque_nm,
+			rearWheelSpeedInput(),
 			process_inputs_.roadwheel_angle_rad,
 			process_inputs_.brake
 		};
@@ -870,41 +920,50 @@ private:
 		state.vehicle_input_stale = !process_inputs_.received;
 		state.gps_velocity_accepted = last_gps_accepted_;
 		state.gyro_accepted = last_gyro_accepted_;
-		state.wheel_speed_accepted = last_wheel_speed_accepted_;
 		state.fuse_freq = static_cast<float>(measurement_fuse_ratio_ * loop_rate_hz_);
 		state.accel_accepted = last_accel_accepted_;
 		state.state = {{
 			ekf_.posE(), ekf_.posN(), ekf_.psi(), ekf_.vx(), ekf_.vy(), ekf_.yawRate(),
-			ekf_.rearWheelSpeed(), ekf_.deltaFxHat(), ekf_.deltaFyHat(), ekf_.muScale()
+			ekf_.deltaFxHat(), ekf_.deltaFyHat(), ekf_.muScale()
 		}};
 		// state[0:2] and state[2] are world ENU; state[3:5] are body FLU;
-		// state[6] is scalar wheel speed; state[7:8] are body FLU force estimates;
-		// state[9] is the global friction scale factor.
+		// state[6:7] are body FLU force estimates; state[8] is the global
+		// friction scale factor.
 		state.variance = {{
 			ekf_.varPosE(), ekf_.varPosN(), ekf_.varPsi(), ekf_.varVx(), ekf_.varVy(),
-			ekf_.varYawRate(), ekf_.varRearWheelSpeed(), ekf_.varDeltaFxHat(), ekf_.varDeltaFyHat(),
+			ekf_.varYawRate(), ekf_.varDeltaFxHat(), ekf_.varDeltaFyHat(),
 			ekf_.varMuScale()
 		}};
+		state.rear_wheel_speed_input = rearWheelSpeedInput();
 		state.beta_rad = ekf_.beta();
-		state.debug_j_mu = debug_j_mu_;
-		state.debug_mu_scale_ref = debug_j_mu_enable_
-			? debug_mu_scale_ref_
-			: std::numeric_limits<float>::quiet_NaN();
-		state.debug_tire_forces = debug_tire_forces_;
-		state.debug_gamma = debug_gamma_;
 		state.w_domain = mu_domain_weight_;
+		state.w_speed = ekf_.muSpeedWeight();
 		state.gamma_domain = mu_domain_gamma_;
 		state.kappa_front = mu_domain_kappa_front_;
 		state.i_mu = ekf_.muInformation();
 		state.i_mu_filt = ekf_.muInformationFiltered();
 		state.c_mu = ekf_.muConfidence();
+		state_publisher_->publish(state);
+
+		// Debug outputs with the same header, so both topics match by stamp.
+		msg::BetaEkfDebug debug;
+		debug.header = state.header;
+		debug.j_mu = debug_j_mu_;
+		debug.mu_scale_ref = debug_j_mu_enable_
+			? debug_mu_scale_ref_
+			: std::numeric_limits<float>::quiet_NaN();
+		debug.tire_forces = debug_tire_forces_;
+		debug.gamma = debug_gamma_;
+		debug.kappa = {{debug_slip_[0], debug_slip_[1]}};
+		debug.alpha = {{debug_slip_[2], debug_slip_[3]}};
 		for (int channel = 0; channel < BetaEKF::MU_CH_COUNT; ++channel) {
-			state.debug_i_mu_by_channel[channel] = ekf_.muInformationByChannel()[channel];
+			debug.i_mu_by_channel[channel] = ekf_.muInformationByChannel()[channel];
 		}
 		for (int i = 0; i < BetaEKF::NX; ++i) {
-			state.debug_xi[i] = ekf_.muSensitivityVector()[i];
+			debug.xi[i] = ekf_.muSensitivityVector()[i];
+			debug.innovations[i] = debug_innovations_[i];
 		}
-		state_publisher_->publish(state);
+		debug_publisher_->publish(debug);
 
 		nav_msgs::msg::Odometry odometry;
 		odometry.header = state.header;
@@ -933,12 +992,6 @@ private:
 		std_msgs::msg::Float32 beta;
 		beta.data = ekf_.beta();
 		beta_publisher_->publish(beta);
-
-		if (debug_j_mu_enable_) {
-			std_msgs::msg::Float32 debug_mu_sensitivity;
-			debug_mu_sensitivity.data = debug_j_mu_;
-			debug_mu_sensitivity_publisher_->publish(debug_mu_sensitivity);
-		}
 	}
 
 	void resetCallback(
@@ -956,7 +1009,6 @@ private:
 	ProcessInputs process_inputs_{};
 	GpsVelocityMeasurement gps_measurement_{};
 	GyroMeasurement gyro_measurement_{};
-	WheelSpeedMeasurement wheel_speed_measurement_{};
 	AccelMeasurement accel_measurement_{};
 
 	double loop_rate_hz_{200.0};
@@ -965,12 +1017,11 @@ private:
 	double reset_gap_s_{0.5};
 	bool fuse_gps_velocity_{true};
 	bool fuse_gyro_{true};
-	bool fuse_wheel_speed_{true};
+	double wheel_speed_scale_{1.019};
 	bool estimator_initialized_{false};
 	bool reset_requested_{false};
 	bool last_gps_accepted_{false};
 	bool last_gyro_accepted_{false};
-	bool last_wheel_speed_accepted_{false};
 	bool last_accel_accepted_{false};
 	bool debug_j_mu_enable_{false};
 	float debug_mu_scale_ref_{1.0F};
@@ -992,20 +1043,27 @@ private:
 	std::array<float, XAL_TIRE_N_GAMMA> debug_gamma_{{
 		std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()
 	}};
+	// [kappa_f, kappa_r, alpha_f, alpha_r]
+	// Innovation z - h(x_prior) of this loop's fusions, state order; NaN if not fused.
+	std::array<float, BetaEKF::NX> debug_innovations_{};
+	std::array<float, XAL_TIRE_N_SLIP> debug_slip_{{
+		std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN(),
+		std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()
+	}};
 	std::string odom_frame_;
 	std::string base_frame_;
 	std::string vehicle_state_topic_;
 	std::string state_topic_;
 	std::string odometry_output_topic_;
 	std::string beta_topic_;
-	std::string debug_mu_sensitivity_topic_;
+	std::string debug_topic_;
 
 	std::chrono::steady_clock::time_point last_loop_time_{std::chrono::steady_clock::now()};
 
 	rclcpp::Publisher<msg::BetaEkfState>::SharedPtr state_publisher_;
 	rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odometry_publisher_;
 	rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr beta_publisher_;
-	rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr debug_mu_sensitivity_publisher_;
+	rclcpp::Publisher<msg::BetaEkfDebug>::SharedPtr debug_publisher_;
 	rclcpp::Subscription<bng_msgs::msg::BngVehicleStateMsg>::SharedPtr vehicle_state_subscription_;
 	rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_service_;
 	rclcpp::TimerBase::SharedPtr estimator_timer_;
