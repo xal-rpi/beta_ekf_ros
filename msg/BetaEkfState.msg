@@ -41,6 +41,12 @@ float32 kappa_front
 # c_mu above already includes w_speed.
 float32 w_speed
 
+# Friction-consistency weight (tuning.mu_xy_gate_enable): 1 while the
+# longitudinal and lateral friction estimates agree (debug mu_star), 0 when
+# they disagree by more than tuning.mu_xy_gate_d_bad. c_mu above includes it.
+# Always 1 when the gate is off.
+float32 w_xy
+
 bool gps_velocity_accepted
 bool gyro_accepted
 bool accel_accepted

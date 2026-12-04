@@ -301,6 +301,69 @@ The scripted validation sequence that produced these numbers is in
 `python_src/beamng_open_loop_control.ipynb` (last cell). The full analysis,
 with figures, is in [docs/mu_domain_validation.md](docs/mu_domain_validation.md).
 
+### Slip-scheduled fcog process noise (`tuning.q_fcog_inflate_*`)
+
+Test option: the Fiala force model is least reliable just past rear-tire
+saturation (see [docs/fiala_mismatch_vs_slip_2026-11-24.md](docs/fiala_mismatch_vs_slip_2026-11-24.md)).
+While the rear slip ratio `|κ_r| = |ω_in − v_x| / max(|v_x|, 0.1)` (wheel-speed input
+and EKF `v_x`, the model's own formula) is inside `[kappa_lo, kappa_hi]` and the
+speed is above 2 m/s, the process noise of fcog_x and fcog_y is multiplied by
+`q_fcog_inflate_factor`, so the accelerometer corrects fcog directly instead of
+pushing the mismatch into `mu_scale`.
+
+| Parameter | Default |
+|---|---|
+| `tuning.q_fcog_inflate_enable` | false |
+| `tuning.q_fcog_inflate_factor` | 100.0 |
+| `tuning.q_fcog_inflate_kappa_lo` | 0.10 |
+| `tuning.q_fcog_inflate_kappa_hi` | 0.35 |
+
+Outputs in `BetaEkfDebug`: `q_fcog_scale` (the multiplier applied) and
+`kappa_r_schedule` (the slip it was scheduled on).
+
+### Friction-consistency gate (`tuning.mu_xy_gate_*`)
+
+A real friction change needs the same μ in every direction; a model mismatch
+usually does not (at slip ramps the longitudinal force wants a higher μ than
+the lateral force, see
+[docs/mu_change_vs_mismatch_2026-11-23.md](docs/mu_change_vs_mismatch_2026-11-23.md)).
+The gate estimates the friction separately from the longitudinal and lateral
+specific force and lets the `mu_scale` update through only while they agree.
+
+Each new accel sample:
+
+1. The continuous model is evaluated at the EKF state, with fcog replaced by
+   the measured specific force (correct load transfer) and μ = `mu_scale`. This
+   gives the instantaneous model force `f = a + d(fcog)/dt / k` and its
+   friction sensitivity `g = df/dμ = A[fcog, μ] / k`, where k is the fcog filter
+   rate (`XAL_INV_TIME_FCOG_X/Y`).
+2. Recursive least squares (window `mu_xy_gate_tau`) for the μ that makes
+   `f` match the measured `a`: `mu_star = [μ_x*, μ_y*]`. A direction counts
+   only while its window-RMS `g` is at least `mu_xy_gate_min_sensitivity`
+   (tire saturated in that direction).
+3. `w_xy` = 1 for `|μ_x* − μ_y*| ≤ d_ok`, 0 for `≥ d_bad`, linear in between,
+   held at its minimum for `hold_s` after a disagreement. If only one
+   direction is identifiable, `w_xy` = 0 when `require_both` is set (else 1).
+
+`w_xy` multiplies `c_mu` (gain only), like `w_domain`; the P_mu floor keeps
+using the information-based confidence.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `tuning.mu_xy_gate_enable` | false | Turns the gate on |
+| `tuning.mu_xy_gate_tau` | 0.3 s | Least-squares window |
+| `tuning.mu_xy_gate_min_sensitivity` | 1.0 m/s² per unit μ | Identifiability threshold |
+| `tuning.mu_xy_gate_d_ok` | 0.10 | Disagreement for full weight |
+| `tuning.mu_xy_gate_d_bad` | 0.20 | Disagreement for zero weight |
+| `tuning.mu_xy_gate_hold_s` | 0.3 s | Hold after a disagreement |
+| `tuning.mu_xy_gate_require_both` | true | Block when only one direction is identifiable |
+| `debug_mu_star_enable` | false | Compute and publish `mu_star` without gating |
+
+Outputs: `w_xy` in `BetaEkfState`; `mu_star` and `mu_star_sensitivity` in
+`BetaEkfDebug`. To tune `d_ok` / `d_bad`, record `mu_star` with
+`debug_mu_star_enable` on a constant surface and look at `|μ_x* − μ_y*|` in
+steady sliding (should pass) and at slip ramps (should block).
+
 ## Debug features
 
 All debug outputs are in `BetaEkfDebug` on `casadi_ekf/debug` (parameter

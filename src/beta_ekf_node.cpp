@@ -169,6 +169,27 @@ private:
 		declare_parameter("tuning.mu_domain_kappa_lock", 0.3);
 		declare_parameter("tuning.mu_domain_hold_s", 0.5);
 
+		// Friction-consistency gate (see updateMuConsistency()): the mu_scale update
+		// is let through only while the longitudinal and lateral friction estimates
+		// mu_x*, mu_y* agree. All values can be changed at runtime.
+		declare_parameter("tuning.mu_xy_gate_enable", false);
+		declare_parameter("tuning.mu_xy_gate_tau", 0.3);              // LS window [s]
+		declare_parameter("tuning.mu_xy_gate_min_sensitivity", 1.0);  // RMS d f / d mu [m/s^2 per unit mu]
+		declare_parameter("tuning.mu_xy_gate_d_ok", 0.10);            // |mu_x* - mu_y*| for full weight
+		declare_parameter("tuning.mu_xy_gate_d_bad", 0.20);           // |mu_x* - mu_y*| for zero weight
+		declare_parameter("tuning.mu_xy_gate_hold_s", 0.3);           // hold after a disagreement [s]
+		declare_parameter("tuning.mu_xy_gate_require_both", true);    // block if only one direction is identifiable
+		// Compute and publish mu_x*, mu_y* without gating (diagnostic).
+		declare_parameter("debug_mu_star_enable", false);
+
+		// Slip-scheduled fcog process-noise inflation (see updateFcogProcessNoise()):
+		// Q of fcog_x / fcog_y is multiplied by q_fcog_inflate_factor while the rear
+		// slip ratio |kappa_r| is inside [kappa_lo, kappa_hi]. Runtime-settable.
+		declare_parameter("tuning.q_fcog_inflate_enable", false);
+		declare_parameter("tuning.q_fcog_inflate_factor", 100.0);
+		declare_parameter("tuning.q_fcog_inflate_kappa_lo", 0.10);
+		declare_parameter("tuning.q_fcog_inflate_kappa_hi", 0.35);
+
 		BetaEKFTuning tuning{};
 		tuning.q_pos_e = tuningParameter("tuning.q_pos_e", tuning.q_pos_e);
 		tuning.q_pos_n = tuningParameter("tuning.q_pos_n", tuning.q_pos_n);
@@ -484,6 +505,7 @@ private:
 		debug_gamma_.fill(std::numeric_limits<float>::quiet_NaN());
 		debug_slip_.fill(std::numeric_limits<float>::quiet_NaN());
 		debug_innovations_.fill(std::numeric_limits<float>::quiet_NaN());
+		resetMuConsistency();
 		gps_measurement_.updated = false;
 		gyro_measurement_.updated = false;
 
@@ -593,6 +615,7 @@ private:
 
 		// =====================================================================
 		// 1. PREDICT -- called every timer tick (default: 200 Hz)
+		updateFcogProcessNoise();
 		// =====================================================================
 		const int prediction_steps = std::max(
 			1, static_cast<int>(std::ceil(dt / kMaximumEkfStepSeconds)));
@@ -657,12 +680,15 @@ private:
 
 		// Match the PX4 update semantics: a sample skipped by the ratio is not
 		// fused later. A future callback must provide a new sample.
+		const bool accel_new = accel_measurement_.updated && accel_measurement_.valid;
 		gps_measurement_.updated = false;
 		gyro_measurement_.updated = false;
 		accel_measurement_.updated = false;
 
-		// Model-validity weight, then friction information -> c_mu and the P_mu floor.
+		// Model-validity and friction-consistency weights, then friction
+		// information -> c_mu and the P_mu floor.
 		updateMuDomain(loop_time);
+		updateMuConsistency(loop_time, accel_new);
 		ekf_.finalizeMuCycle();
 
 		if (!ekf_.checkHealth()) {
@@ -786,6 +812,172 @@ private:
 		}
 
 		return true;
+	}
+
+	// -------------------------------------------------------------------------
+	// FRICTION-CONSISTENCY GATE for the mu_scale update
+	//
+	// A true friction change needs the same mu in every direction; a model
+	// mismatch usually does not (e.g. at slip ramps the longitudinal force wants
+	// a higher mu than the lateral force). Per new accel sample:
+	//   - evaluate the continuous model at the EKF state with fcog replaced by
+	//     the measured specific force (correct load transfer) and mu = mu_hat;
+	//   - instantaneous model specific force f = a + d(fcog)/dt / k and its
+	//     friction sensitivity g = d f / d mu = A[fcog, mu] / k (k = fcog filter rate);
+	//   - recursive least squares with forgetting (window tau) for the mu that
+	//     makes f match the measured a, using f(mu) ~ f + g (mu - mu_hat):
+	//       N <- lambda N + g (a - f + g mu_hat),  G <- lambda G + g^2,  mu* = N / G
+	//   - a direction is identifiable when its window-RMS g >= min_sensitivity
+	//     (tire saturated in that direction);
+	//   - w_xy = 1 for |mu_x* - mu_y*| <= d_ok, 0 for >= d_bad, linear between,
+	//     held at its minimum for hold_s after any w_xy < 1.
+	// w_xy multiplies c_mu (gain only), like w_domain.
+	// -------------------------------------------------------------------------
+	// Slip-scheduled fcog process noise. kappa_r uses the same formula and inputs
+	// as the model's rear slip ratio: (omega_in - vx) / max(|vx|, 0.1), with the
+	// wheel-speed input and the EKF's vx. Below XAL_LOW_SPEED_V_HI the slip is
+	// ill-defined and the scale stays 1.
+	void updateFcogProcessNoise()
+	{
+		const float vx = ekf_.vx();
+		fcog_kappa_r_ = (rearWheelSpeedInput() - vx) / std::max(std::fabs(vx), 0.1F);
+		float scale = 1.0F;
+
+		if (get_parameter("tuning.q_fcog_inflate_enable").as_bool()) {
+			const double lo = get_parameter("tuning.q_fcog_inflate_kappa_lo").as_double();
+			const double hi = get_parameter("tuning.q_fcog_inflate_kappa_hi").as_double();
+			const double speed = std::hypot(ekf_.vx(), ekf_.vy());
+			const double k = std::fabs(fcog_kappa_r_);
+
+			if (speed > XAL_LOW_SPEED_V_HI && k >= lo && k <= hi) {
+				scale = static_cast<float>(std::max(get_parameter("tuning.q_fcog_inflate_factor").as_double(), 1.0));
+			}
+		}
+
+		ekf_.setFcogProcessNoiseScale(scale);
+	}
+
+	void resetMuConsistency()
+	{
+		mu_xy_num_.fill(0.0); mu_xy_den_.fill(0.0); mu_xy_wsum_ = 0.0;
+		mu_star_.fill(std::numeric_limits<float>::quiet_NaN());
+		mu_star_sensitivity_.fill(std::numeric_limits<float>::quiet_NaN());
+		mu_xy_weight_ = 1.0F; mu_xy_hold_value_ = 1.0F;
+		mu_xy_hold_until_ = std::chrono::steady_clock::time_point{};
+		mu_xy_last_time_ = std::chrono::steady_clock::time_point{};
+		ekf_.setMuConsistencyWeight(1.0F);
+	}
+
+	void updateMuConsistency(std::chrono::steady_clock::time_point now, bool accel_new)
+	{
+		const bool gate = get_parameter("tuning.mu_xy_gate_enable").as_bool();
+		const bool debug = get_parameter("debug_mu_star_enable").as_bool();
+
+		if (!gate && !debug) {
+			resetMuConsistency();
+			return;
+		}
+
+		if (accel_new) {
+			const double tau = std::max(get_parameter("tuning.mu_xy_gate_tau").as_double(), 1e-3);
+			const double dt = mu_xy_last_time_ == std::chrono::steady_clock::time_point{}
+				? 1.0 / loop_rate_hz_
+				: std::chrono::duration<double>(now - mu_xy_last_time_).count();
+			mu_xy_last_time_ = now;
+			const double lambda = std::exp(-std::clamp(dt, 0.0, 1.0) / tau);
+
+			// Measured specific force in body FLU (accel is stored FRD).
+			const float a_x = accel_measurement_.accel_frd[0];
+			const float a_y = -accel_measurement_.accel_frd[1];
+			const float mu_hat = ekf_.muScale();
+
+			casadi_real x_in[BetaEKF::NX] {
+				ekf_.posE(), ekf_.posN(), ekf_.psi(), ekf_.vx(), ekf_.vy(), ekf_.yawRate(),
+				a_x, a_y, mu_hat
+			};
+			casadi_real u_in[XAL_EKF_NU] {
+				rearWheelSpeedInput(),
+				process_inputs_.roadwheel_angle_rad,
+				process_inputs_.brake
+			};
+			casadi_real xdot[BetaEKF::NX] {};
+			casadi_real A_raw[BetaEKF::NX * BetaEKF::NX] {};
+			casadi_real B_raw[BetaEKF::NX * XAL_EKF_NU] {};
+			const casadi_real *arg[xal_continuous_model_SZ_ARG] {};
+			casadi_real *res[xal_continuous_model_SZ_RES] {};
+			casadi_int iw[xal_continuous_model_SZ_IW] {};
+			casadi_real w[xal_continuous_model_SZ_W] {};
+			arg[0] = x_in; arg[1] = u_in;
+			res[0] = xdot; res[1] = A_raw; res[2] = B_raw;
+
+			if (xal_continuous_model(arg, res, iw, w, 0) == 0) {
+				const double k[2] {XAL_INV_TIME_FCOG_X, XAL_INV_TIME_FCOG_Y};
+				const double a[2] {a_x, a_y};
+				const int row[2] {BetaEKF::DELTA_FX, BetaEKF::DELTA_FY};
+				double f[2], g[2];
+				bool finite_ok = true;
+
+				for (int i = 0; i < 2; ++i) {
+					// CasADi dense output is column-major: A[row][col] = A_raw[row + col * NX].
+					f[i] = a[i] + xdot[row[i]] / k[i];
+					g[i] = A_raw[row[i] + BetaEKF::MU_SCALE * BetaEKF::NX] / k[i];
+					finite_ok = finite_ok && std::isfinite(f[i]) && std::isfinite(g[i]);
+				}
+
+				if (finite_ok) {
+					mu_xy_wsum_ = lambda * mu_xy_wsum_ + 1.0;
+
+					for (int i = 0; i < 2; ++i) {
+						mu_xy_num_[i] = lambda * mu_xy_num_[i] + g[i] * (a[i] - f[i] + g[i] * mu_hat);
+						mu_xy_den_[i] = lambda * mu_xy_den_[i] + g[i] * g[i];
+					}
+				}
+			}
+		}
+
+		const double min_sens = get_parameter("tuning.mu_xy_gate_min_sensitivity").as_double();
+		bool identifiable[2] {false, false};
+
+		for (int i = 0; i < 2; ++i) {
+			const double rms = mu_xy_wsum_ > 0.0 ? std::sqrt(mu_xy_den_[i] / mu_xy_wsum_) : 0.0;
+			mu_star_sensitivity_[i] = static_cast<float>(rms);
+			identifiable[i] = rms >= min_sens && mu_xy_den_[i] > 0.0;
+			mu_star_[i] = identifiable[i]
+				? static_cast<float>(mu_xy_num_[i] / mu_xy_den_[i])
+				: std::numeric_limits<float>::quiet_NaN();
+		}
+
+		if (!gate) {
+			mu_xy_weight_ = 1.0F;
+			ekf_.setMuConsistencyWeight(1.0F);
+			return;
+		}
+
+		const double d_ok = get_parameter("tuning.mu_xy_gate_d_ok").as_double();
+		const double d_bad = std::max(get_parameter("tuning.mu_xy_gate_d_bad").as_double(), d_ok + 1e-6);
+		float weight = 1.0F;
+
+		if (identifiable[0] && identifiable[1]) {
+			const double d = std::fabs(mu_star_[0] - mu_star_[1]);
+			weight = static_cast<float>(std::clamp((d_bad - d) / (d_bad - d_ok), 0.0, 1.0));
+		} else if (identifiable[0] || identifiable[1]) {
+			weight = get_parameter("tuning.mu_xy_gate_require_both").as_bool() ? 0.0F : 1.0F;
+		}
+
+		const double hold_s = std::max(get_parameter("tuning.mu_xy_gate_hold_s").as_double(), 0.0);
+
+		if (weight < 1.0F) {
+			mu_xy_hold_value_ = now < mu_xy_hold_until_ ? std::min(mu_xy_hold_value_, weight) : weight;
+			mu_xy_hold_until_ = now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+				std::chrono::duration<double>(hold_s));
+		}
+
+		if (now < mu_xy_hold_until_) {
+			weight = std::min(weight, mu_xy_hold_value_);
+		}
+
+		mu_xy_weight_ = weight;
+		ekf_.setMuConsistencyWeight(weight);
 	}
 
 	// -------------------------------------------------------------------------
@@ -938,6 +1130,7 @@ private:
 		state.beta_rad = ekf_.beta();
 		state.w_domain = mu_domain_weight_;
 		state.w_speed = ekf_.muSpeedWeight();
+		state.w_xy = mu_xy_weight_;
 		state.gamma_domain = mu_domain_gamma_;
 		state.kappa_front = mu_domain_kappa_front_;
 		state.i_mu = ekf_.muInformation();
@@ -963,6 +1156,10 @@ private:
 			debug.xi[i] = ekf_.muSensitivityVector()[i];
 			debug.innovations[i] = debug_innovations_[i];
 		}
+		debug.mu_star = {{mu_star_[0], mu_star_[1]}};
+		debug.mu_star_sensitivity = {{mu_star_sensitivity_[0], mu_star_sensitivity_[1]}};
+		debug.q_fcog_scale = ekf_.fcogProcessNoiseScale();
+		debug.kappa_r_schedule = fcog_kappa_r_;
 		debug_publisher_->publish(debug);
 
 		nav_msgs::msg::Odometry odometry;
@@ -1046,6 +1243,17 @@ private:
 	// [kappa_f, kappa_r, alpha_f, alpha_r]
 	// Innovation z - h(x_prior) of this loop's fusions, state order; NaN if not fused.
 	std::array<float, BetaEKF::NX> debug_innovations_{};
+	// Friction-consistency gate state (updateMuConsistency()).
+	std::array<double, 2> mu_xy_num_{};
+	std::array<double, 2> mu_xy_den_{};
+	double mu_xy_wsum_{0.0};
+	std::array<float, 2> mu_star_{{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()}};
+	std::array<float, 2> mu_star_sensitivity_{{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()}};
+	float mu_xy_weight_{1.0F};
+	float fcog_kappa_r_{std::numeric_limits<float>::quiet_NaN()};
+	float mu_xy_hold_value_{1.0F};
+	std::chrono::steady_clock::time_point mu_xy_hold_until_{};
+	std::chrono::steady_clock::time_point mu_xy_last_time_{};
 	std::array<float, XAL_TIRE_N_SLIP> debug_slip_{{
 		std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN(),
 		std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()

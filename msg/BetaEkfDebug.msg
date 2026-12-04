@@ -47,3 +47,18 @@ float32[9] xi
 # Includes samples rejected by the gate. NaN when that measurement was not
 # fused this loop; pos_e, pos_n, psi and mu_scale are never measured (always NaN).
 float32[9] innovations
+
+# Friction estimate per direction (tuning.mu_xy_gate_enable or
+# debug_mu_star_enable): the mu that makes the model's instantaneous specific
+# force match the measured one, longitudinal [0] and lateral [1], by recursive
+# least squares over tuning.mu_xy_gate_tau. NaN while that direction is not
+# identifiable (window-RMS sensitivity < tuning.mu_xy_gate_min_sensitivity).
+float32[2] mu_star
+# Window-RMS friction sensitivity d f / d mu of each direction [m/s^2 per unit mu].
+float32[2] mu_star_sensitivity
+
+# Slip-scheduled fcog process noise (tuning.q_fcog_inflate_*): multiplier applied
+# to Q of fcog_x / fcog_y in this loop's prediction (1 = default), and the rear
+# slip ratio it was scheduled on, (rear_wheel_speed_input - vx) / max(|vx|, 0.1).
+float32 q_fcog_scale
+float32 kappa_r_schedule
