@@ -57,8 +57,16 @@ float32[2] mu_star
 # Window-RMS friction sensitivity d f / d mu of each direction [m/s^2 per unit mu].
 float32[2] mu_star_sensitivity
 
-# Slip-scheduled fcog process noise (tuning.q_fcog_inflate_*): multiplier applied
-# to Q of fcog_x / fcog_y in this loop's prediction (1 = default), and the rear
-# slip ratio it was scheduled on, (rear_wheel_speed_input - vx) / max(|vx|, 0.1).
-float32 q_fcog_scale
-float32 kappa_r_schedule
+# Normalised innovation squared y^T S^-1 y of this loop's fusions (the gating
+# statistic, also for rejected ones): [gps_velocity (2 dof), gyro (1), accel (2)].
+# NaN if that sensor was not fused in this loop.
+float32[3] nis
+
+# Slip-dependent tire-force process noise (tuning.q_force_*, see README):
+# rear normalised combined slip rho_r = z_r / 3 at the EKF state, the force-error
+# standard deviations [sigma_par, sigma_perp] (m/s^2) along / across the model
+# specific force, and the diagonal of the added Q term L_f S_f L_f^T dt of this
+# loop's last prediction, [vel_x, vel_y, fcog_x, fcog_y]. NaN / 0 when inactive.
+float32 rho_r
+float32[2] force_sigma
+float32[4] q_force_diag

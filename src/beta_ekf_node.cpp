@@ -23,6 +23,7 @@ extern "C" {
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace beta_ekf_ros
 {
@@ -182,13 +183,24 @@ private:
 		// Compute and publish mu_x*, mu_y* without gating (diagnostic).
 		declare_parameter("debug_mu_star_enable", false);
 
-		// Slip-scheduled fcog process-noise inflation (see updateFcogProcessNoise()):
-		// Q of fcog_x / fcog_y is multiplied by q_fcog_inflate_factor while the rear
-		// slip ratio |kappa_r| is inside [kappa_lo, kappa_hi]. Runtime-settable.
-		declare_parameter("tuning.q_fcog_inflate_enable", false);
-		declare_parameter("tuning.q_fcog_inflate_factor", 100.0);
-		declare_parameter("tuning.q_fcog_inflate_kappa_lo", 0.10);
-		declare_parameter("tuning.q_fcog_inflate_kappa_hi", 0.35);
+		// Slip-dependent tire-force process noise (see updateForceNoise()). Defaults:
+		// docs/data/fiala_sigma_rho_poly.yaml (fit_sigma_rho.py, runs 009-014) and the
+		// rear Fiala parameters / mass of the model export. Runtime-settable.
+		declare_parameter("tuning.q_force_enable", false);
+		declare_parameter("tuning.q_force_scale", 1.0);        // multiplier on S_f
+		declare_parameter("tuning.q_force_tau_c", 0.138);      // [s] error correlation time
+		declare_parameter("tuning.q_force_v_min", 3.0);        // [m/s] min EKF vx
+		declare_parameter("tuning.q_force_f_min", 1.0);        // [m/s^2] min |f_model|
+		declare_parameter("tuning.q_force_rho_max", 7.5);      // rho clamp (end of fitted data)
+		declare_parameter("tuning.q_force_sigma_min", 0.1);    // [m/s^2] sigma floor
+		// sigma(rho) = sum_k c_k x^k, x = ln(1 + min(rho, rho_max)) [m/s^2]
+		declare_parameter("tuning.q_force_coef_par", std::vector<double>{0.75977, 2.63385, -2.60511, 0.61849});
+		declare_parameter("tuning.q_force_coef_perp", std::vector<double>{0.39134, 1.03642, -0.92107, 0.18992});
+		declare_parameter("tuning.q_force_mass", 851.18);              // [kg]
+		declare_parameter("tuning.q_force_rear_c_x", 115970.02983);    // [N]
+		declare_parameter("tuning.q_force_rear_c_y", 110202.71301);    // [N/rad]
+		declare_parameter("tuning.q_force_rear_mu_x", 0.88992);        // nominal, before mu_scale
+		declare_parameter("tuning.q_force_rear_mu_y", 0.97560);
 
 		BetaEKFTuning tuning{};
 		tuning.q_pos_e = tuningParameter("tuning.q_pos_e", tuning.q_pos_e);
@@ -505,6 +517,7 @@ private:
 		debug_gamma_.fill(std::numeric_limits<float>::quiet_NaN());
 		debug_slip_.fill(std::numeric_limits<float>::quiet_NaN());
 		debug_innovations_.fill(std::numeric_limits<float>::quiet_NaN());
+		debug_nis_.fill(std::numeric_limits<float>::quiet_NaN());
 		resetMuConsistency();
 		gps_measurement_.updated = false;
 		gyro_measurement_.updated = false;
@@ -541,7 +554,7 @@ private:
 	// (state order), if that call reached the EKF update. count_before is
 	// ekf_.updateCount() read before the call; rows are the measured states in
 	// measurement-row order.
-	void recordInnovation(unsigned count_before, std::initializer_list<int> rows)
+	void recordInnovation(unsigned count_before, std::initializer_list<int> rows, int nis_channel)
 	{
 		if (ekf_.updateCount() == count_before) {
 			return;  // Returned before the update; diagnostics belong to an earlier fusion.
@@ -557,6 +570,10 @@ private:
 
 		for (const int row : rows) {
 			debug_innovations_[row] = diagnostics.innovation[i++];
+		}
+
+		if (diagnostics.has_gamma) {
+			debug_nis_[nis_channel] = diagnostics.gamma;
 		}
 	}
 
@@ -615,7 +632,7 @@ private:
 
 		// =====================================================================
 		// 1. PREDICT -- called every timer tick (default: 200 Hz)
-		updateFcogProcessNoise();
+		updateForceNoise();
 		// =====================================================================
 		const int prediction_steps = std::max(
 			1, static_cast<int>(std::ceil(dt / kMaximumEkfStepSeconds)));
@@ -644,6 +661,7 @@ private:
 			accel_measurement_.updated;
 
 		debug_innovations_.fill(std::numeric_limits<float>::quiet_NaN());
+		debug_nis_.fill(std::numeric_limits<float>::quiet_NaN());
 
 		if (measurement_updated && shouldFuseMeasurements(measurement_fuse_ratio_)) {
 			if (fuse_gps_velocity_ && gps_measurement_.updated && gps_measurement_.valid) {
@@ -653,7 +671,7 @@ private:
 					gps_measurement_.velocity_ned[1],
 					gps_measurement_.velocity_ned[2],
 					gps_measurement_.q_nb);
-				recordInnovation(count, {BetaEKF::VX, BetaEKF::VY});
+				recordInnovation(count, {BetaEKF::VX, BetaEKF::VY}, 0);
 				if (!last_gps_accepted_) {
 					warnFusionRejected("GPS velocity");
 				}
@@ -663,7 +681,7 @@ private:
 			if (fuse_gyro_ && gyro_measurement_.updated && gyro_measurement_.valid) {
 				const unsigned count = ekf_.updateCount();
 				last_gyro_accepted_ = ekf_.fuseGyro(gyro_measurement_.gyro_frd);
-				recordInnovation(count, {BetaEKF::YAW_RATE});
+				recordInnovation(count, {BetaEKF::YAW_RATE}, 1);
 				if (!last_gyro_accepted_) {
 					warnFusionRejected("Gyro");
 				}
@@ -672,7 +690,7 @@ private:
 			if (accel_measurement_.updated && accel_measurement_.valid) {
 				const unsigned count = ekf_.updateCount();
 				last_accel_accepted_ = ekf_.fuseAccel(accel_measurement_.accel_frd);
-				recordInnovation(count, {BetaEKF::DELTA_FX, BetaEKF::DELTA_FY});
+				recordInnovation(count, {BetaEKF::DELTA_FX, BetaEKF::DELTA_FY}, 2);
 				// if (!last_accel_accepted_) {
 				// 	warnFusionRejected("Acceleration");
 				// }
@@ -833,28 +851,99 @@ private:
 	//     held at its minimum for hold_s after any w_xy < 1.
 	// w_xy multiplies c_mu (gain only), like w_domain.
 	// -------------------------------------------------------------------------
-	// Slip-scheduled fcog process noise. kappa_r uses the same formula and inputs
-	// as the model's rear slip ratio: (omega_in - vx) / max(|vx|, 0.1), with the
-	// wheel-speed input and the EKF's vx. Below XAL_LOW_SPEED_V_HI the slip is
-	// ill-defined and the scale stays 1.
-	void updateFcogProcessNoise()
+	// -------------------------------------------------------------------------
+	// SLIP-DEPENDENT TIRE-FORCE PROCESS NOISE
+	//
+	// The Fiala tire-force prediction has an error w_f = [df_x, df_y] (body FLU
+	// specific force) whose size depends on the rear normalised combined slip
+	//   rho = z_r / 3,  z_r = sqrt((C_x kappa_r / (mu mu_x F_zr))^2
+	//                            + (C_y tan(alpha_r) / (mu mu_y F_zr))^2),
+	// mu = estimated mu_scale. With the model specific force
+	//   f = [(F_xf cos d - F_yf sin d + F_xr) / m, (F_xf sin d + F_yf cos d + F_yr) / m],
+	// u = f / |f|, v = [-u_y, u_x]:
+	//   Sigma_f = sigma_par(rho)^2 u u^T + sigma_perp(rho)^2 v v^T     [(m/s^2)^2]
+	//   S_f     = scale * 2 tau_c * Sigma_f                           [(m/s^2)^2 s]
+	// and the core adds Q += L_f S_f L_f^T dt (BetaEKF::setForceNoiseIntensity()).
+	// S_f = 0 (nominal Q) when disabled, below v_min / f_min, or on any failure.
+	// -------------------------------------------------------------------------
+	void updateForceNoise()
 	{
-		const float vx = ekf_.vx();
-		fcog_kappa_r_ = (rearWheelSpeedInput() - vx) / std::max(std::fabs(vx), 0.1F);
-		float scale = 1.0F;
+		const float nan = std::numeric_limits<float>::quiet_NaN();
+		float S[2][2] {};
+		force_rho_ = nan;
+		force_sigma_ = {{nan, nan}};
 
-		if (get_parameter("tuning.q_fcog_inflate_enable").as_bool()) {
-			const double lo = get_parameter("tuning.q_fcog_inflate_kappa_lo").as_double();
-			const double hi = get_parameter("tuning.q_fcog_inflate_kappa_hi").as_double();
-			const double speed = std::hypot(ekf_.vx(), ekf_.vy());
-			const double k = std::fabs(fcog_kappa_r_);
-
-			if (speed > XAL_LOW_SPEED_V_HI && k >= lo && k <= hi) {
-				scale = static_cast<float>(std::max(get_parameter("tuning.q_fcog_inflate_factor").as_double(), 1.0));
-			}
+		if (get_parameter("tuning.q_force_enable").as_bool() && evaluateForceNoise(S)) {
+			ekf_.setForceNoiseIntensity(S);
+			return;
 		}
 
-		ekf_.setFcogProcessNoiseScale(scale);
+		const float zero[2][2] {};
+		ekf_.setForceNoiseIntensity(zero);
+	}
+
+	static double polyval(const std::vector<double> &c, double x)
+	{
+		double y = 0.0;
+		for (auto it = c.rbegin(); it != c.rend(); ++it) {
+			y = y * x + *it;
+		}
+		return y;
+	}
+
+	bool evaluateForceNoise(float S[2][2])
+	{
+		if (ekf_.vx() <= get_parameter("tuning.q_force_v_min").as_double()) {
+			return false;
+		}
+
+		const float mu = ekf_.muScale();
+		std::array<float, XAL_TIRE_N_FORCES> forces{};
+		std::array<float, XAL_TIRE_N_GAMMA> gamma{};
+		std::array<float, XAL_TIRE_N_SLIP> slip{};
+
+		if (!(mu > 0.F) || !evaluateTireModel(mu, forces, gamma, &slip)) {
+			return false;
+		}
+
+		const double m = get_parameter("tuning.q_force_mass").as_double();
+		const double d = process_inputs_.roadwheel_angle_rad;
+		const double fx = (forces[0] * std::cos(d) - forces[1] * std::sin(d) + forces[3]) / m;
+		const double fy = (forces[0] * std::sin(d) + forces[1] * std::cos(d) + forces[4]) / m;
+		const double F = std::hypot(fx, fy);
+
+		const double fz_r = std::max(static_cast<double>(forces[5]), 1.0);
+		const double zx = get_parameter("tuning.q_force_rear_c_x").as_double() * slip[1]
+			/ (mu * get_parameter("tuning.q_force_rear_mu_x").as_double() * fz_r);
+		const double zy = get_parameter("tuning.q_force_rear_c_y").as_double() * std::tan(slip[3])
+			/ (mu * get_parameter("tuning.q_force_rear_mu_y").as_double() * fz_r);
+		const double rho = std::hypot(zx, zy) / 3.0;
+
+		if (!std::isfinite(F) || !std::isfinite(rho)) {
+			return false;
+		}
+
+		force_rho_ = static_cast<float>(rho);
+		const double rho_max = get_parameter("tuning.q_force_rho_max").as_double();
+		const double sigma_min = get_parameter("tuning.q_force_sigma_min").as_double();
+		const double x = std::log1p(std::clamp(rho, 0.0, std::max(rho_max, 0.0)));
+		const double s_par = std::max(polyval(get_parameter("tuning.q_force_coef_par").as_double_array(), x), sigma_min);
+		const double s_perp = std::max(polyval(get_parameter("tuning.q_force_coef_perp").as_double_array(), x), sigma_min);
+		force_sigma_ = {{static_cast<float>(s_par), static_cast<float>(s_perp)}};
+
+		if (F < get_parameter("tuning.q_force_f_min").as_double()) {
+			return false;  // force direction undefined: nominal Q
+		}
+
+		const double ux = fx / F, uy = fy / F;
+		const double vx = -uy, vy = ux;
+		const double k = std::max(get_parameter("tuning.q_force_scale").as_double(), 0.0)
+			* 2.0 * std::max(get_parameter("tuning.q_force_tau_c").as_double(), 0.0);
+		const double a = s_par * s_par, b = s_perp * s_perp;
+		S[0][0] = static_cast<float>(k * (a * ux * ux + b * vx * vx));
+		S[1][1] = static_cast<float>(k * (a * uy * uy + b * vy * vy));
+		S[0][1] = S[1][0] = static_cast<float>(k * (a * ux * uy + b * vx * vy));
+		return std::isfinite(S[0][0]) && std::isfinite(S[1][1]) && std::isfinite(S[0][1]);
 	}
 
 	void resetMuConsistency()
@@ -1158,8 +1247,12 @@ private:
 		}
 		debug.mu_star = {{mu_star_[0], mu_star_[1]}};
 		debug.mu_star_sensitivity = {{mu_star_sensitivity_[0], mu_star_sensitivity_[1]}};
-		debug.q_fcog_scale = ekf_.fcogProcessNoiseScale();
-		debug.kappa_r_schedule = fcog_kappa_r_;
+		debug.nis = debug_nis_;
+		debug.rho_r = force_rho_;
+		debug.force_sigma = {{force_sigma_[0], force_sigma_[1]}};
+		for (int i = 0; i < 4; ++i) {
+			debug.q_force_diag[i] = ekf_.diagnostics().q_force_diag[i];
+		}
 		debug_publisher_->publish(debug);
 
 		nav_msgs::msg::Odometry odometry;
@@ -1243,6 +1336,8 @@ private:
 	// [kappa_f, kappa_r, alpha_f, alpha_r]
 	// Innovation z - h(x_prior) of this loop's fusions, state order; NaN if not fused.
 	std::array<float, BetaEKF::NX> debug_innovations_{};
+	// NIS y^T S^-1 y of this loop's fusions [gps_vel (2), gyro (1), accel (2)]; NaN if not fused.
+	std::array<float, 3> debug_nis_{};
 	// Friction-consistency gate state (updateMuConsistency()).
 	std::array<double, 2> mu_xy_num_{};
 	std::array<double, 2> mu_xy_den_{};
@@ -1250,7 +1345,8 @@ private:
 	std::array<float, 2> mu_star_{{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()}};
 	std::array<float, 2> mu_star_sensitivity_{{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()}};
 	float mu_xy_weight_{1.0F};
-	float fcog_kappa_r_{std::numeric_limits<float>::quiet_NaN()};
+	float force_rho_{std::numeric_limits<float>::quiet_NaN()};
+	std::array<float, 2> force_sigma_{{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()}};
 	float mu_xy_hold_value_{1.0F};
 	std::chrono::steady_clock::time_point mu_xy_hold_until_{};
 	std::chrono::steady_clock::time_point mu_xy_last_time_{};

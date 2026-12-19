@@ -110,7 +110,7 @@ from there `vx`, `vy`, `yaw_rate` and `fcog_x/y`. This removes the effect of
 torque-input errors on the estimate. The export switch is `WHEEL_SPEED_INPUT`
 in `process_model_and_jacobians_export.ipynb` (`XAL_WHEEL_SPEED_INPUT` in
 `generated/xal_ekf_dimensions.h`). Equations and the reasoning are in
-[docs/wheel_speed_input_plan_2026-11-12.md](docs/wheel_speed_input_plan_2026-11-12.md).
+[docs/reports/2026-11-12_wheel_speed_input_plan.md](docs/reports/2026-11-12_wheel_speed_input_plan.md).
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -193,7 +193,7 @@ information the measurements carry.
 > *inside* the domain points to the right friction has **not yet been
 > validated**. A launch-specific failure (torque input too high → saturated
 > rear tire → `mu_scale` pulled down) and its fixes are analysed in
-> [docs/mu_x_launch_issue.md](docs/mu_x_launch_issue.md).
+> [docs/reports/2026-11-06_mu_x_launch_issue.md](docs/reports/2026-11-06_mu_x_launch_issue.md).
 Once per loop:
 
 1. The friction sensitivity `ξ = ∂x/∂mu_scale` is propagated with the model
@@ -299,34 +299,51 @@ ros2 param set /beta_ekf tuning.mu_domain_enable true
 
 The scripted validation sequence that produced these numbers is in
 `python_src/beamng_open_loop_control.ipynb` (last cell). The full analysis,
-with figures, is in [docs/mu_domain_validation.md](docs/mu_domain_validation.md).
+with figures, is in [docs/reports/2026-11-05_mu_domain_validation.md](docs/reports/2026-11-05_mu_domain_validation.md).
 
-### Slip-scheduled fcog process noise (`tuning.q_fcog_inflate_*`)
+### Slip-dependent tire-force process noise (`tuning.q_force_*`)
 
-Test option: the Fiala force model is least reliable just past rear-tire
-saturation (see [docs/fiala_mismatch_vs_slip_2026-11-24.md](docs/fiala_mismatch_vs_slip_2026-11-24.md)).
-While the rear slip ratio `|κ_r| = |ω_in − v_x| / max(|v_x|, 0.1)` (wheel-speed input
-and EKF `v_x`, the model's own formula) is inside `[kappa_lo, kappa_hi]` and the
-speed is above 2 m/s, the process noise of fcog_x and fcog_y is multiplied by
-`q_fcog_inflate_factor`, so the accelerometer corrects fcog directly instead of
-pushing the mismatch into `mu_scale`.
+The Fiala specific-force prediction has an error whose size depends on the rear
+normalised combined slip ρ and is similar across asphalt, sand and snow
+([docs/reports/2026-12-03_fiala_sigma_vs_rho.md](docs/reports/2026-12-03_fiala_sigma_vs_rho.md)).
+This option tells the filter about that error at its source, a 2-D specific-force
+disturbance `w_f = [δf_x, δf_y]` (body FLU), instead of leaving it to `mu_scale`.
+`Q_μ` is not changed. Each loop:
 
-| Parameter | Default |
-|---|---|
-| `tuning.q_fcog_inflate_enable` | false |
-| `tuning.q_fcog_inflate_factor` | 100.0 |
-| `tuning.q_fcog_inflate_kappa_lo` | 0.10 |
-| `tuning.q_fcog_inflate_kappa_hi` | 0.35 |
+1. ρ = z_r/3, z_r = √((C_x κ_r / (μ̂ μ_x F_zr))² + (C_y tan α_r / (μ̂ μ_y F_zr))²), at the EKF state.
+2. Model specific force f = [(F_xf cos δ − F_yf sin δ + F_xr)/m, (F_xf sin δ + F_yf cos δ + F_yr)/m],
+   u = f/|f|, v = [−u_y, u_x].
+3. σ(ρ) = max(Σ_k c_k x^k, σ_min), x = ln(1 + min(ρ, ρ_max)); fitted to the
+   cross-surface RMS error ([docs/analysis/fit_sigma_rho.py](docs/analysis/fit_sigma_rho.py)).
+4. Σ_f = σ∥² uuᵀ + σ⊥² vvᵀ, white-noise intensity S_f = scale · 2τ_c · Σ_f.
+5. Q += L_f S_f L_fᵀ dt, where L_f = ∂ẋ/∂w_f has 1 at (v_x, δf_x), (v_y, δf_y) and
+   k_x, k_y (`XAL_INV_TIME_FCOG_X/Y`) at (fcog_x, δf_x), (fcog_y, δf_y).
 
-Outputs in `BetaEkfDebug`: `q_fcog_scale` (the multiplier applied) and
-`kappa_r_schedule` (the slip it was scheduled on).
+Below `v_min` (EKF v_x) or `f_min` (|f|), or if anything is non-finite, the nominal Q is used.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `tuning.q_force_enable` | false | |
+| `tuning.q_force_scale` | 1.0 | multiplier on S_f |
+| `tuning.q_force_tau_c` | 0.138 | error correlation time [s] |
+| `tuning.q_force_v_min` | 3.0 | [m/s] |
+| `tuning.q_force_f_min` | 1.0 | [m/s²] |
+| `tuning.q_force_rho_max` | 7.5 | ρ clamp (end of fitted data) |
+| `tuning.q_force_sigma_min` | 0.1 | σ floor [m/s²] |
+| `tuning.q_force_coef_par` | [0.75977, 2.63385, −2.60511, 0.61849] | c_0..c_3 of σ∥ |
+| `tuning.q_force_coef_perp` | [0.39134, 1.03642, −0.92107, 0.18992] | c_0..c_3 of σ⊥ |
+| `tuning.q_force_mass`, `q_force_rear_{c_x,c_y,mu_x,mu_y}` | export metadata | |
+
+Outputs in `BetaEkfDebug`: `rho_r`, `force_sigma` [σ∥, σ⊥], `q_force_diag`
+(added Q for v_x, v_y, fcog_x, fcog_y). Derivation and evaluation:
+[docs/reports/2026-12-04_fiala_force_q.md](docs/reports/2026-12-04_fiala_force_q.md).
 
 ### Friction-consistency gate (`tuning.mu_xy_gate_*`)
 
 A real friction change needs the same μ in every direction; a model mismatch
 usually does not (at slip ramps the longitudinal force wants a higher μ than
 the lateral force, see
-[docs/mu_change_vs_mismatch_2026-11-23.md](docs/mu_change_vs_mismatch_2026-11-23.md)).
+[docs/reports/2026-11-23_mu_change_vs_mismatch.md](docs/reports/2026-11-23_mu_change_vs_mismatch.md)).
 The gate estimates the friction separately from the longitudinal and lateral
 specific force and lets the `mu_scale` update through only while they agree.
 
